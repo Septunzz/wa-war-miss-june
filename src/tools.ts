@@ -1,3 +1,15 @@
+/**
+ * Tool registry: every MCP tool the agent can call, defined as data.
+ *
+ * A tool is a name, a description the model reads, a Zod shape for validation,
+ * and a `run` that returns an envelope. `run` never throws — `toEnvelope`
+ * converts anything thrown into `{ ok: false, error }`, because an MCP tool that
+ * throws loses the error detail the model needs to recover.
+ *
+ * Validation happens twice on purpose. The Zod `shape` is what the MCP SDK
+ * advertises to the client, and `parse()` re-validates the same shape at call
+ * time so a hand-crafted or stale client cannot bypass it.
+ */
 import { z } from 'zod';
 import type { WaClient } from './client.js';
 import { WaError, toEnvelope } from './errors.js';
@@ -11,9 +23,18 @@ export interface ToolDef {
   run(args: Record<string, unknown>): Promise<Envelope<unknown>>;
 }
 
+/**
+ * A bounded integer with a default. Every "how many" argument uses this so no
+ * caller can ask for an unbounded result set and stall the agent's context.
+ */
 const limitSchema = (def: number, max = 200) => z.number().int().min(1).max(max).default(def);
 const chatArg = z.string().describe('Chat: phone number like +911234567890, or a JID (…@s.whatsapp.net, …@g.us).');
 
+/**
+ * Validate args against the tool's shape and throw a single readable
+ * INVALID_ARGUMENT listing every failure. Zod's own error object is too noisy to
+ * put in an envelope the model has to interpret.
+ */
 function parse<S extends z.ZodRawShape>(shape: S, args: Record<string, unknown>): z.infer<z.ZodObject<S>> {
   const res = z.object(shape).safeParse(args);
   if (!res.success) {
@@ -23,6 +44,13 @@ function parse<S extends z.ZodRawShape>(shape: S, args: Record<string, unknown>)
   return res.data;
 }
 
+/**
+ * Build the full tool list bound to one client.
+ *
+ * The order is the order the model sees them in, so read tools come first and
+ * destructive ones (delete_message, leave_group) sit at the end where they are
+ * least likely to be picked by accident.
+ */
 export function createTools(client: WaClient): ToolDef[] {
   const sendShape = {
     to: z.string().describe('Recipient: phone number like +911234567890, or a JID (…@s.whatsapp.net, …@g.us).'),
@@ -54,6 +82,10 @@ export function createTools(client: WaClient): ToolDef[] {
   };
 
   return [
+    // ---- sending -----------------------------------------------------------
+    // `send_message` is the only tool that can both send text and media. The
+    // media flag changes the payload build in media.ts, so the two paths stay in
+    // one tool rather than two that would drift apart.
     {
       name: 'send_message',
       description:
@@ -146,10 +178,16 @@ export function createTools(client: WaClient): ToolDef[] {
       description: 'Get the linked WhatsApp account (number, JID, name).',
       shape: {},
       run: () => toEnvelope(async () => {
+        // The profile lives in creds.json, so nudge a lazy client to start
+        // before asking — otherwise a freshly spawned server answers null.
         await client.ensureStarted();
         return client.getProfile();
       }),
     },
+    // ---- reading the local cache -------------------------------------------
+    // Everything from here to get_group_info reads the SQLite cache that the
+    // client fills while connected. They work while disconnected, which is why
+    // they are safe to call after a dropped socket.
     {
       name: 'search_contacts',
       description: 'Search contacts and chat names by name or phone number.',
@@ -267,6 +305,11 @@ export function createTools(client: WaClient): ToolDef[] {
           return client.edit(a.chat, a.message_id, a.text);
         }),
     },
+    // ---- destructive -------------------------------------------------------
+    // Both of these are gated behind confirm:true. The gate is enforced in
+    // client.ts *before* any connection attempt, so an unpaired server still
+    // answers CONFIRMATION_REQUIRED rather than NOT_PAIRED — the model learns
+    // what it actually did wrong instead of a misleading connection error.
     {
       name: 'delete_message',
       description: 'Revoke (delete for everyone) one of your own messages. Requires confirm:true.',
@@ -306,6 +349,20 @@ export function createTools(client: WaClient): ToolDef[] {
           return client.listContacts(a.limit, a.query);
         }),
     },
+    // ---- polling vs long-poll ----------------------------------------------
+    // Two ways to wait for inbound messages, and they solve different problems:
+    //
+    //   get_new_messages  — a cursor. Cheap, stateless, returns immediately with
+    //                       whatever matches. The caller re-polls on its own
+    //                       schedule, so it cannot miss a gap between calls.
+    //
+    //   wait_for_messages — blocks up to 60 s inside the tool and returns the
+    //                       moment a message lands. Expensive per call but it
+    //                       costs the *agent* nothing while waiting, which is
+    //                       the whole point: no tokens burned on sleep loops.
+    //
+    // Prefer wait_for_messages for "tell me when something arrives" and
+    // get_new_messages when reconciling after a disconnect.
     {
       name: 'get_new_messages',
       description: 'Messages at or after a timestamp (seconds), oldest first — cursor-style polling.',

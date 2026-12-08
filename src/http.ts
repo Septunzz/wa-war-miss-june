@@ -37,6 +37,19 @@ const SWEEP_MS = 5_000;
 const DEFAULT_STALE_MS = 90_000;
 export const PID_FILE = 'httpd.pid';
 
+/**
+ * The daemon's lifecycle in one place, because it has three independent exit
+ * conditions and they interact:
+ *
+ *   1. A session is stale  — no traffic for `staleMs`. Dropped by the sweep.
+ *   2. The daemon is idle  — zero sessions for `idleMs`. Triggers shutdown.
+ *   3. A signal arrives    — SIGINT/SIGTERM/stdin close. Immediate shutdown.
+ *
+ * Two things override (2): `--always-on`, and a configured webhook URL (a live
+ * push target needs the daemon up even when no agent is attached). Without those
+ * overrides the daemon is a short-lived sidecar that costs nothing when unused.
+ */
+
 export interface HttpOptions {
   port: number;
   idleMs: number;
@@ -166,6 +179,11 @@ export async function startHttpServer(opts: HttpOptions): Promise<void> {
   });
 
   async function handleMcp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    // Session routing: the SDK sends its session id as a header on every request
+    // after the first. A known id goes straight to its transport. An unknown or
+    // absent id must be an `initialize` — anything else is a client that lost
+    // its session (typically a daemon restart), so answer 400 and let it retry
+    // rather than silently opening a second transport.
     const sessionId = req.headers['mcp-session-id'];
     if (typeof sessionId === 'string') {
       const existing = sessions.get(sessionId);

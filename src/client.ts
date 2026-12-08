@@ -184,6 +184,20 @@ const RESTART_REQUIRED = 515;
 const LOGGED_OUT = 401;
 const CONNECTION_REPLACED = 440;
 
+/**
+ * WhatsApp disconnect codes that need different handling. These arrive as the
+ * HTTP-ish status on the Boom error inside `connection.update.lastDisconnect`:
+ *
+ *   515 RESTART_REQUIRED       — normal after pairing; reconnect *immediately*
+ *                                with no backoff, or the link never completes.
+ *   401 LOGGED_OUT             — the device link is gone. Clear the session and
+ *                                stop; retrying just burns attempts forever.
+ *   440 CONNECTION_REPLACED    — another process took the session. Do not fight
+ *                                it; a later tool call reconnects on demand.
+ *
+ * Anything else is a transient drop and goes through exponential backoff.
+ */
+
 /** Extract an HTTP-ish status code from a Boom/Error without depending on Boom types. */
 export function statusCodeOf(err: unknown): number | undefined {
   if (err && typeof err === 'object') {
@@ -208,6 +222,16 @@ export class WaClient {
   private readonly connectWaitMs: number;
   private st: ConnState;
   private sock: WaSocketLike | undefined;
+  /**
+   * Generation counter for socket ownership.
+   *
+   * Every reconnect increments `gen` and the new socket's event handlers capture
+   * it. A handler whose captured `gen` no longer matches is a leftover from a
+   * dead socket and must do nothing — otherwise a late event from an old
+   * connection writes state into the current one. `bind()`'s `guard()` is the
+   * only thing enforcing this, and it is why every event registration goes
+   * through it rather than calling `sock.ev.on` directly.
+   */
   private gen = 0;
   private attempt = 0;
   private connecting = false;

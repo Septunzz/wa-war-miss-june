@@ -1,4 +1,28 @@
 #!/usr/bin/env node
+/**
+ * `wa-mcp` command-line interface.
+ *
+ * Two distinct kinds of command live here, and mixing them up is the main source
+ * of confusion:
+ *
+ *   1. Read commands (chats, messages, contacts, search, statuses, chat, last,
+ *      context, all-contacts, new). These touch ONLY the local SQLite cache. They
+ *      never open a socket and work fine while unpaired, as long as a store
+ *      exists. They are fast and safe to run in a loop.
+ *
+ *   2. Live commands (send, sync, react, read, download, loc, sticker, vcard,
+ *      edit, del, typing, group, leave, participants, invite, group-set,
+ *      create-group, code). These open a WhatsApp connection for the duration of
+ *      the command and close it again.
+ *
+ * Because WhatsApp permits one live connection per linked device, every live
+ * command calls `refuseIfServerLive` first: if the MCP server already holds the
+ * session, opening a second socket would kick it off, so the CLI refuses unless
+ * `--force` is passed. That check is the reason `--force` exists on send/sync.
+ *
+ * Output is always one JSON envelope on stdout so the CLI composes with jq and
+ * with other agents. Diagnostics go to stderr.
+ */
 import path from 'node:path';
 import { readFileSync, rmSync } from 'node:fs';
 import qrcode from 'qrcode-terminal';
@@ -59,6 +83,12 @@ function print(env: Envelope<unknown>): void {
   process.stdout.write(`${JSON.stringify(env, null, 2)}\n`);
 }
 
+/**
+ * Pull `--name value` out of an argv array, removing both tokens so the
+ * positional parser that runs afterwards does not see them. Throws when the flag
+ * is present but gets no value, or when the next token is itself a flag (which
+ * means the user forgot the value).
+ */
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(name);
   if (i < 0) return undefined;
@@ -68,6 +98,7 @@ function flag(args: string[], name: string): string | undefined {
   return v;
 }
 
+/** Pull a presence-only `--name` out of argv. Defaults to false. */
 function boolFlag(args: string[], name: string): boolean {
   const i = args.indexOf(name);
   if (i < 0) return false;
@@ -75,6 +106,7 @@ function boolFlag(args: string[], name: string): boolean {
   return true;
 }
 
+/** Parse a positive integer positional, or fall back to `def` when absent. */
 function positiveInt(v: string | undefined, def: number, label: string): number {
   if (v === undefined) return def;
   const n = Number(v);
@@ -82,10 +114,18 @@ function positiveInt(v: string | undefined, def: number, label: string): number 
   return n;
 }
 
+/** Construct a client for a one-shot CLI command (no runtime publishing). */
 function makeClient(authDir: string, store: Store = openStore(authDir)): WaClient {
   return new WaClient({ authDir, factory: baileysFactory, store, log: (m) => log(`[wa-mcp] ${m}`) });
 }
 
+/**
+ * Guard every live command: if a server already owns the session, say so plainly
+ * instead of letting Baileys silently take the connection away from it.
+ *
+ * `--force` is a deliberate override for the case where the "live" pid is stale
+ * or the user knows the server is dead. It will kick the other connection.
+ */
 function refuseIfServerLive(authDir: string, force: boolean): void {
   const live = liveRuntime(authDir);
   if (live && !force) {

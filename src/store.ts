@@ -1,3 +1,19 @@
+/**
+ * Local message cache.
+ *
+ * Two implementations share the `Store` interface: `ChatStore` (in-memory plus a
+ * JSON file) and `SqliteStore` (sqlstore.ts, the default). Both answer the same
+ * questions, so the client and the CLI never care which one is behind them.
+ *
+ * Why a cache exists at all: Baileys v7 ships no store. Without one, every
+ * "show me the last messages" call would have to re-fetch from WhatsApp, and
+ * `reply_to`, `download_media` and `messageContext` would be impossible — they
+ * all need the raw WAMessage for a message id we only saw in an event.
+ *
+ * Retention is deliberate and bounded (see MAX_RAW and MAX_MESSAGES_PER_CHAT):
+ * an unbounded cache of a busy account would grow without limit, so old raw
+ * messages are dropped and the tools that need them say "recent messages only".
+ */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getContentType, normalizeMessageContent } from '@whiskeysockets/baileys';
@@ -60,7 +76,17 @@ export function receiptKey(chat: string, messageId: string): string {
   return `${chat}|${messageId}`;
 }
 
-/** Merge two receipts for one message: keep the furthest status reached. */
+/**
+ * Merge two receipts for one message: keep the furthest status reached.
+ *
+ * WhatsApp can deliver receipts out of order — a `read` for a group message can
+ * arrive before the `delivered` for the same id — so "last write wins" would
+ * move a message backwards. Ranking by status and keeping the higher one makes
+ * the merge order-independent.
+ *
+ * `error` is the exception: it is a terminal fact about this send attempt, so it
+ * always wins, but the timestamp still takes the later of the two.
+ */
 export function mergeReceipt(existing: ReceiptRecord | undefined, incoming: ReceiptRecord): ReceiptRecord {
   if (!existing) return incoming;
   if (incoming.status === 'error') return { ...incoming, ts: Math.max(incoming.ts, existing.ts) };

@@ -58,6 +58,10 @@ export function createTools(client: WaClient): ToolDef[] {
     media_path: z.string().optional().describe('Absolute path to a local image/video/audio/document to send.'),
     caption: z.string().optional().describe('Caption for image/video/document (audio sends it as a follow-up text).'),
     reply_to: z.string().optional().describe('Message id to quote as a reply (must be in the recent-message cache).'),
+    mentions: z
+      .array(z.string())
+      .optional()
+      .describe('JIDs or phone numbers to actually tag. The text must also contain @<number> for each, or nothing is highlighted.'),
   };
   const chatsShape = { limit: limitSchema(20).describe('Max chats to return (1-200).') };
   const messagesShape = {
@@ -94,11 +98,12 @@ export function createTools(client: WaClient): ToolDef[] {
       run: (args) =>
         toEnvelope(async () => {
           const a = parse(sendShape, args);
-          const input: { text?: string; mediaPath?: string; caption?: string; replyTo?: string } = {};
+          const input: { text?: string; mediaPath?: string; caption?: string; replyTo?: string; mentions?: string[] } = {};
           if (a.text !== undefined) input.text = a.text;
           if (a.media_path !== undefined) input.mediaPath = a.media_path;
           if (a.caption !== undefined) input.caption = a.caption;
           if (a.reply_to !== undefined) input.replyTo = a.reply_to;
+          if (a.mentions !== undefined) input.mentions = a.mentions;
           return client.send(a.to, input);
         }),
     },

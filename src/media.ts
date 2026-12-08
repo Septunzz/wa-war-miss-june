@@ -54,6 +54,15 @@ export interface SendInput {
   caption?: string;
   /** Message id to quote (must still be in the local raw cache). */
   replyTo?: string;
+  /**
+   * JIDs to actually notify with a mention.
+   *
+   * WhatsApp does not parse `@name` out of the text — the client only renders a
+   * tappable mention when the JID is listed in contextInfo.mentionedJid AND the
+   * text contains the matching `@<user>` token. Supplying one without the other
+   * produces text that looks like a tag but notifies nobody.
+   */
+  mentions?: string[];
 }
 
 /**
@@ -63,10 +72,14 @@ export interface SendInput {
 export function buildSendPayloads(input: SendInput): AnyMessageContent[] {
   const text = input.text?.trim() ? input.text : undefined;
   const caption = input.caption?.trim() ? input.caption : undefined;
+  // Only pass contextInfo through when there is something to mention; an empty
+  // mentionedJid array is accepted by the server but produces a stray context.
+  const mentionedJid = input.mentions?.filter((j) => j.length > 0) ?? [];
+  const contextInfo = mentionedJid.length > 0 ? { mentionedJid } : undefined;
 
   if (!input.mediaPath) {
     if (!text) throw new WaError('INVALID_ARGUMENT', 'Provide text, or media_path.');
-    return [{ text }];
+    return [contextInfo ? { text, contextInfo } : { text }];
   }
 
   const media = classifyMedia(input.mediaPath);
@@ -74,21 +87,29 @@ export function buildSendPayloads(input: SendInput): AnyMessageContent[] {
   const url = input.mediaPath;
   switch (media.kind) {
     case 'image':
-      return [cap ? { image: { url }, caption: cap } : { image: { url } }];
+      return [
+        cap
+          ? { image: { url }, caption: cap, ...(contextInfo ? { contextInfo } : {}) }
+          : { image: { url }, ...(contextInfo ? { contextInfo } : {}) },
+      ];
     case 'video':
-      return [cap ? { video: { url }, caption: cap } : { video: { url } }];
+      return [
+        cap
+          ? { video: { url }, caption: cap, ...(contextInfo ? { contextInfo } : {}) }
+          : { video: { url }, ...(contextInfo ? { contextInfo } : {}) },
+      ];
     case 'audio': {
       const out: AnyMessageContent[] = [
         { audio: { url }, mimetype: media.mime, ptt: media.mime.startsWith('audio/ogg') },
       ];
-      if (cap) out.push({ text: cap });
+      if (cap) out.push(contextInfo ? { text: cap, contextInfo } : { text: cap });
       return out;
     }
     case 'document':
       return [
         cap
-          ? { document: { url }, mimetype: media.mime, fileName: media.fileName, caption: cap }
-          : { document: { url }, mimetype: media.mime, fileName: media.fileName },
+          ? { document: { url }, mimetype: media.mime, fileName: media.fileName, caption: cap, ...(contextInfo ? { contextInfo } : {}) }
+          : { document: { url }, mimetype: media.mime, fileName: media.fileName, ...(contextInfo ? { contextInfo } : {}) },
       ];
   }
 }

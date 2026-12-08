@@ -42,7 +42,7 @@ import { WebhookSink } from './webhook.js';
 const USAGE = `wa-mcp CLI
   pair [--phone <number>]              link WhatsApp (QR in terminal, or pairing code with --phone)
   status                               paired | pairing | not_paired (+ live server info)
-  send <number> <text> [--media <path>] [--caption <text>] [--reply-to <id>] [--force]
+  send <number> <text> [--media <path>] [--caption <text>] [--reply-to <id>] [--mention <jid>] [--force]
   sync [seconds]                       connect briefly to refresh the local chat/message cache
   chats [limit]                        recent chats (from local cache)
   messages <chat> [n]                  recent messages in a chat (from local cache)
@@ -186,19 +186,28 @@ async function cmdSend(authDir: string, args: string[]): Promise<Envelope<unknow
   const media = flag(args, '--media');
   const caption = flag(args, '--caption');
   const replyTo = flag(args, '--reply-to');
+  // --mention may be repeated; collect every occurrence before the positional
+  // parse so a list of tags does not eat the recipient.
+  const mentions: string[] = [];
+  for (;;) {
+    const next = flag(args, '--mention');
+    if (next === undefined) break;
+    mentions.push(next);
+  }
   const [to, ...rest] = args;
   const text = rest.join(' ');
-  if (!to || (!text && !media)) throw new WaError('INVALID_ARGUMENT', 'usage: send <number> <text> [--media <path>] [--caption <text>] [--reply-to <id>]');
+  if (!to || (!text && !media)) throw new WaError('INVALID_ARGUMENT', 'usage: send <number> <text> [--media <path>] [--caption <text>] [--reply-to <id>] [--mention <jid>]');
   if (!isRegistered(authDir)) throw notPairedError();
   refuseIfServerLive(authDir, force);
   const client = makeClient(authDir);
   try {
     await client.start();
-    const input: { text?: string; mediaPath?: string; caption?: string; replyTo?: string } = {};
+    const input: { text?: string; mediaPath?: string; caption?: string; replyTo?: string; mentions?: string[] } = {};
     if (text) input.text = text;
     if (media) input.mediaPath = path.resolve(media);
     if (caption) input.caption = caption;
     if (replyTo) input.replyTo = replyTo;
+    if (mentions.length > 0) input.mentions = mentions;
     return ok(await client.send(to, input));
   } finally {
     await client.stop();

@@ -62,7 +62,7 @@ export interface WaApi {
   getMessageStatus(chat?: string, messageId?: string, limit?: number): Promise<unknown>;
   getWebhookStatus(): Promise<unknown>;
   // Writing
-  sendMessage(to: string, text?: string, mediaPath?: string, caption?: string, replyTo?: string): Promise<unknown>;
+  sendMessage(to: string, text?: string, mediaPath?: string, caption?: string, replyTo?: string, mentions?: string[]): Promise<unknown>;
   sendLocation(to: string, latitude: number, longitude: number, name?: string, address?: string): Promise<unknown>;
   sendContact(to: string, contacts: { name: string; phone: string; email?: string }[]): Promise<unknown>;
   sendSticker(to: string, mediaPath: string): Promise<unknown>;
@@ -362,8 +362,8 @@ export function createWaApi(client: WaClient): WaApi {
     },
     getWebhookStatus: async () => client.webhookStatus(),
 
-    sendMessage: async (to, text, mediaPath, caption, replyTo) =>
-      client.send(to, { text, mediaPath, caption, replyTo }),
+    sendMessage: async (to, text, mediaPath, caption, replyTo, mentions) =>
+      client.send(to, { text, mediaPath, caption, replyTo, mentions }),
     sendLocation: async (to, latitude, longitude, name, address) =>
       client.sendLocation(to, latitude, longitude, name, address),
     sendContact: async (to, contacts) => client.sendContact(to, contacts),
@@ -566,7 +566,7 @@ export async function runCode(
     '  waitForMessage: function (timeoutS, chat, contains) { return host("wait.waitForMessage", args([timeoutS === undefined ? 10 : timeoutS, chat === undefined ? null : chat, contains === undefined ? "" : contains, DEADLINE])).then(unwrap); },' +
       '  getMessageStatus: function (chat, messageId, limit) { return host("getMessageStatus", args([chat, messageId, limit])).then(unwrap); },' +
       '  getWebhookStatus: function () { return host("getWebhookStatus", "[]").then(unwrap); },' +
-      '  sendMessage: function (to, text, mediaPath, caption, replyTo) { return host("sendMessage", args([to, text, mediaPath, caption, replyTo])).then(unwrap); },' +
+      '  sendMessage: function (to, text, mediaPath, caption, replyTo, mentions) { return host("sendMessage", args([to, text, mediaPath, caption, replyTo, mentions])).then(unwrap); },' +
       '  sendLocation: function (to, latitude, longitude, name, address) { return host("sendLocation", args([to, latitude, longitude, name, address])).then(unwrap); },' +
       '  sendContact: function (to, contacts) { return host("sendContact", args([to, contacts])).then(unwrap); },' +
       '  sendSticker: function (to, mediaPath) { return host("sendSticker", args([to, mediaPath])).then(unwrap); },' +
@@ -685,7 +685,8 @@ export function createCodeModeServer(client: WaClient, options: CodeModeOptions 
       description:
         'Run JavaScript against WhatsApp. The code is the body of an async function: return exits it and the returned value becomes data. Only the wa object is available. ' +
         'Reads: wa.getStatus(), wa.listChats(limit?), wa.getChat(chat), wa.getMessages(chat, limit?), wa.searchMessages(query, limit?), wa.listContacts(limit?), wa.getProfile(), wa.searchContacts(query, limit?), wa.syncContacts(), wa.getLastInteraction(chat), wa.getMessageContext(chat, messageId, before?, after?), wa.getNewMessages(sinceTs, limit?, chat?), wa.waitForMessages(timeoutS?, chat?), wa.getMessageStatus(chat?, messageId?, limit?), wa.getWebhookStatus(), wa.downloadMedia(chat, messageId, saveDir?). ' +
-        'Writes: wa.send(to, text), wa.sendMessage(to, text?, mediaPath?, caption?, replyTo?), wa.sendLocation(to, latitude, longitude, name?, address?), wa.sendContact(to, [{name, phone, email?}]), wa.sendSticker(to, mediaPath), wa.reactMessage(chat, messageId, emoji), wa.markRead(chat, messageId?), wa.editMessage(chat, messageId, text), wa.sendTyping(chat, state?). ' +
+        'Writes: wa.send(to, text), wa.sendMessage(to, text?, mediaPath?, caption?, replyTo?, mentions?), wa.sendLocation(to, latitude, longitude, name?, address?), wa.sendContact(to, [{name, phone, email?}]), wa.sendSticker(to, mediaPath), wa.reactMessage(chat, messageId, emoji), wa.markRead(chat, messageId?), wa.editMessage(chat, messageId, text), wa.sendTyping(chat, state?). ' +
+        'To tag someone in a group, pass their JID in mentions AND put the matching @<number> in the text; passes one without the other notifies nobody. ' +
         'Groups: wa.getGroupInfo(chat), wa.createGroup(subject, phones[]), wa.updateGroup(chat, subject?, description?), wa.getGroupInvite(chat, reset?). ' +
         'Destructive, need confirm:true: wa.deleteMessage(chat, messageId, confirm), wa.leaveGroup(chat, confirm), wa.groupParticipants(chat, action, phones[], confirm). ' +
         'Waits: wa.waitForMessages(timeoutS?, chat?) returns {messages, timed_out, cursor, clamped, budget_exhausted}; a wait longer than the snippet budget is CLAMPED and resumes on the next call from the cursor. wa.waitForMessage(timeoutS?, chat?, contains?) waits for a message whose text contains a substring. ' +

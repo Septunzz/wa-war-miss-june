@@ -685,7 +685,14 @@ export class WaClient {
 
   async send(to: string, input: SendInput): Promise<SendResult> {
     const jid = normalizeJid(to);
-    const payloads = buildSendPayloads(input);
+    // Mentions arrive as bare phone numbers or arbitrary JIDs; normalise them the
+    // same way as the recipient so a mention can never be a malformed JID that
+    // WhatsApp silently ignores.
+    const normalized: SendInput = { ...input };
+    if (input.mentions && input.mentions.length > 0) {
+      normalized.mentions = input.mentions.map((m) => normalizeJid(m));
+    }
+    const payloads = buildSendPayloads(normalized);
     if (input.mediaPath) await assertMediaReadable(input.mediaPath);
     let quoted: unknown;
     if (input.replyTo) {

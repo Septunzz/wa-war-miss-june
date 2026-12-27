@@ -6,13 +6,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 WORKDIR /app
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json tsconfig.json tsconfig.build.json ./
 COPY scripts ./scripts
-RUN npm ci
-
-COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
-RUN npm run build && npm prune --omit=dev
+
+# npm ci automatically runs postinstall (patch-sdk.mjs) and prepare (npm run build)
+RUN npm ci && npm prune --omit=dev --ignore-scripts
 
 ENV NODE_ENV=production
 ENV TZ=Asia/Jakarta

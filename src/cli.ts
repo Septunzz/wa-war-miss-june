@@ -38,6 +38,9 @@ import { WaitCoordinator } from './waits.js';
 import { openStore } from './sqlstore.js';
 import type { Store } from './store.js';
 import { WebhookSink } from './webhook.js';
+import { DEFAULT_PORT } from './http.js';
+import { WaScheduler } from './scheduler.js';
+import type { RepeatMode } from './scheduler.js';
 
 const USAGE = `wa-mcp CLI
   pair [--phone <number>]              link WhatsApp (QR in terminal, or pairing code with --phone)
@@ -72,6 +75,10 @@ const USAGE = `wa-mcp CLI
   group-set <chat> [--subject <s>] [--description <d>]   rename/redescribe a group
   create-group <subject> <phone...>    create a new group
   code "<js>" [--timeout ms]            run a code-mode snippet (wa.* helpers, wa.files, resumable waits)
+  schedule <to> <when> <text...> [--war] [--offset <ms>] [--repeat daily|weekly] [--label <name>]
+  schedules [pending|history|all]      list scheduled messages
+  cancel-schedule <id|semua>           cancel a pending schedule
+  clock                                check NTP atomic clock offset (WIB)
   stop                                 stop the shared wa-mcp http daemon
 `;
 
@@ -198,6 +205,32 @@ async function cmdSend(authDir: string, args: string[]): Promise<Envelope<unknow
   const text = rest.join(' ');
   if (!to || (!text && !media)) throw new WaError('INVALID_ARGUMENT', 'usage: send <number> <text> [--media <path>] [--caption <text>] [--reply-to <id>] [--mention <jid>]');
   if (!isRegistered(authDir)) throw notPairedError();
+
+  // If the shared HTTP daemon is live and --force wasn't requested, forward seamlessly via HTTP!
+  if (!force) {
+    const port = Number(process.env['WA_MCP_HTTP_PORT'] ?? DEFAULT_PORT);
+    try {
+      const h = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
+      if (h.ok) {
+        const res = await fetch(`http://127.0.0.1:${port}/api/send`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            to,
+            ...(text ? { text } : {}),
+            ...(media ? { media_path: path.resolve(media) } : {}),
+            ...(caption ? { caption } : {}),
+            ...(replyTo ? { reply_to: replyTo } : {}),
+            ...(mentions.length > 0 ? { mentions } : {}),
+          }),
+        });
+        return (await res.json()) as Envelope<unknown>;
+      }
+    } catch {
+      /* daemon not running on HTTP; fall back to direct socket */
+    }
+  }
+
   refuseIfServerLive(authDir, force);
   const client = makeClient(authDir);
   try {
@@ -587,6 +620,100 @@ async function main(): Promise<number> {
       case 'create-group':
         env = await cmdCreateGroup(authDir, args);
         break;
+      case 'schedule': {
+        const war = boolFlag(args, '--war');
+        const offsetRaw = flag(args, '--offset');
+        const repeatRaw = flag(args, '--repeat');
+        const label = flag(args, '--label');
+        const [to, when, ...rest] = args;
+        const text = rest.join(' ');
+        if (!to || !when || !text) {
+          throw new WaError('INVALID_ARGUMENT', 'usage: schedule <to> <when> <text...> [--war] [--offset <ms>] [--repeat daily|weekly] [--label <name>]');
+        }
+        const repeat: RepeatMode = repeatRaw === 'daily' || repeatRaw === 'weekly' ? repeatRaw : 'none';
+        const offsetMs = offsetRaw !== undefined ? Number(offsetRaw) : undefined;
+        const port = Number(process.env['WA_MCP_HTTP_PORT'] ?? DEFAULT_PORT);
+        let httpEnv: Envelope<unknown> | undefined;
+        try {
+          const h = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
+          if (h.ok) {
+            const res = await fetch(`http://127.0.0.1:${port}/api/schedules`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                to,
+                when,
+                text,
+                war_mode: war,
+                ...(offsetMs !== undefined ? { offset_ms: offsetMs } : {}),
+                repeat,
+                ...(label ? { label } : {}),
+                source: 'cli',
+              }),
+            });
+            httpEnv = (await res.json()) as Envelope<unknown>;
+          }
+        } catch {
+          /* fall back to local disk write */
+        }
+        if (httpEnv) {
+          env = httpEnv;
+        } else {
+          const client = makeClient(authDir);
+          const sched = new WaScheduler(client, { authDir });
+          env = ok(
+            await sched.schedule({
+              to,
+              when,
+              text,
+              war_mode: war,
+              ...(offsetMs !== undefined ? { offset_ms: offsetMs } : {}),
+              repeat,
+              ...(label ? { label } : {}),
+              source: 'cli',
+            }),
+          );
+        }
+        break;
+      }
+      case 'schedules': {
+        const filterArg = args[0];
+        const filter = filterArg === 'history' || filterArg === 'all' ? filterArg : 'pending';
+        const client = makeClient(authDir);
+        const sched = new WaScheduler(client, { authDir });
+        env = ok(sched.list(filter, 50));
+        break;
+      }
+      case 'cancel-schedule': {
+        const id = requireArg(args[0], 'schedule id (e.g. J1 or semua)');
+        const port = Number(process.env['WA_MCP_HTTP_PORT'] ?? DEFAULT_PORT);
+        let httpEnv: Envelope<unknown> | undefined;
+        try {
+          const h = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
+          if (h.ok) {
+            const res = await fetch(`http://127.0.0.1:${port}/api/schedules/${encodeURIComponent(id)}`, {
+              method: 'DELETE',
+            });
+            httpEnv = (await res.json()) as Envelope<unknown>;
+          }
+        } catch {
+          /* fall back */
+        }
+        if (httpEnv) {
+          env = httpEnv;
+        } else {
+          const client = makeClient(authDir);
+          const sched = new WaScheduler(client, { authDir });
+          env = ok(sched.cancel(id));
+        }
+        break;
+      }
+      case 'clock': {
+        const client = makeClient(authDir);
+        const sched = new WaScheduler(client, { authDir });
+        env = ok(await sched.clock.sync());
+        break;
+      }
       default:
         process.stdout.write(USAGE);
         return cmd === undefined || cmd === 'help' || cmd === '--help' ? 0 : 1;
@@ -599,4 +726,7 @@ async function main(): Promise<number> {
   }
 }
 
-main().then((code) => process.exit(code));
+main().then((code) => {
+  process.exitCode = code;
+  setTimeout(() => process.exit(code), 25).unref();
+});

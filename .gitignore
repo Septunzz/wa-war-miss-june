@@ -1,7 +1,15 @@
 auth/
+workspaces/
+data/
+bin/
 node_modules/
 dist/
 *.log
+*.pid
+*.sqlite
+*.sqlite-*
+*.db
+.env
+.env.*
 .serena/
 .verify/
-

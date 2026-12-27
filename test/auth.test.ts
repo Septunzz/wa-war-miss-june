@@ -30,6 +30,12 @@ describe('isRegistered', () => {
     expect(isRegistered(mkdtempSync(path.join(tmpdir(), 'wa-mcp-auth-')))).toBe(false);
   });
 
+  it('rejects an incomplete requestPairingCode placeholder without device suffix or account', () => {
+    const dir = authDirWith({ registered: false, me: { id: '6281234567890@s.whatsapp.net', name: '~' } });
+    expect(isRegistered(dir)).toBe(false);
+    expect(readMe(dir)).toBeUndefined();
+  });
+
   it('reads the identity details', () => {
     const dir = authDirWith({ registered: false, me: { id: '919876543210:12@s.whatsapp.net', name: 'Aswath', lid: '1234@lid' } });
     expect(readMe(dir)).toEqual({ id: '919876543210:12@s.whatsapp.net', name: 'Aswath', lid: '1234@lid' });

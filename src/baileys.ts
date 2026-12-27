@@ -21,7 +21,10 @@ export const baileysFactory: SocketFactory = async ({ authDir }) => {
     auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
     version: latest.version,
     logger,
-    browser: Browsers.macOS('Desktop'),
+    // Chrome (Ubuntu) sends CompanionWebClientType.CHROME (1), which WhatsApp
+    // requires for 8-digit phone-number pairing codes as well as QR linking
+    // (Browsers.macOS('Desktop') maps to deprecated ELECTRON=7 and fails code linking).
+    browser: Browsers.ubuntu('Chrome'),
     markOnlineOnConnect: false,
     syncFullHistory: false,
     generateHighQualityLinkPreview: false,

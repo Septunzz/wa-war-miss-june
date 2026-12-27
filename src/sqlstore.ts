@@ -75,11 +75,14 @@ const MAX_RAW = Number(process.env['WA_MCP_MAX_RAW'] ?? 500);
  */
 export class SqliteStore implements Store {
   private readonly db: DatabaseSync;
+  private rawInsertsSincePrune = 0;
 
   constructor(file: string) {
     mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA temp_store = MEMORY;');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, name TEXT, last_ts INTEGER, unread INTEGER);
       CREATE TABLE IF NOT EXISTS contacts (id TEXT PRIMARY KEY, name TEXT);
@@ -100,6 +103,7 @@ export class SqliteStore implements Store {
   }
 
   ingestChats(chats: Chat[]): void {
+    if (chats.length === 0) return;
     const stmt = this.db.prepare(`
       INSERT INTO chats (id, name, last_ts, unread) VALUES (?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
@@ -107,20 +111,37 @@ export class SqliteStore implements Store {
         last_ts = MAX(COALESCE(chats.last_ts, 0), COALESCE(excluded.last_ts, 0)),
         unread = COALESCE(excluded.unread, chats.unread)
     `);
-    for (const c of chats) {
-      if (!c.id) continue;
-      const name = c.name ?? c.displayName ?? null;
-      const ts = toSeconds(c.conversationTimestamp) ?? toSeconds(c.lastMessageRecvTimestamp);
-      const unread = typeof c.unreadCount === 'number' ? c.unreadCount : null;
-      stmt.run(c.id, name, ts, unread);
+    const useTx = chats.length > 1;
+    if (useTx) this.db.exec('BEGIN');
+    try {
+      for (const c of chats) {
+        if (!c.id) continue;
+        const name = c.name ?? c.displayName ?? null;
+        const ts = toSeconds(c.conversationTimestamp) ?? toSeconds(c.lastMessageRecvTimestamp);
+        const unread = typeof c.unreadCount === 'number' ? c.unreadCount : null;
+        stmt.run(c.id, name, ts, unread);
+      }
+      if (useTx) this.db.exec('COMMIT');
+    } catch (err) {
+      if (useTx) this.db.exec('ROLLBACK');
+      throw err;
     }
   }
 
   ingestContacts(contacts: Partial<Contact>[]): void {
+    if (contacts.length === 0) return;
     const stmt = this.db.prepare('INSERT INTO contacts (id, name) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name');
-    for (const c of contacts) {
-      const name = c.name ?? c.notify ?? c.verifiedName;
-      if (c.id) stmt.run(c.id, name ?? null);
+    const useTx = contacts.length > 1;
+    if (useTx) this.db.exec('BEGIN');
+    try {
+      for (const c of contacts) {
+        const name = c.name ?? c.notify ?? c.verifiedName;
+        if (c.id) stmt.run(c.id, name ?? null);
+      }
+      if (useTx) this.db.exec('COMMIT');
+    } catch (err) {
+      if (useTx) this.db.exec('ROLLBACK');
+      throw err;
     }
   }
 
@@ -151,7 +172,10 @@ export class SqliteStore implements Store {
 
   putRaw(id: string, msg: unknown): void {
     this.db.prepare('INSERT OR REPLACE INTO raw (id, json) VALUES (?, ?)').run(id, JSON.stringify(msg));
-    this.db.prepare('DELETE FROM raw WHERE id NOT IN (SELECT id FROM raw ORDER BY rowid DESC LIMIT ?)').run(MAX_RAW);
+    if (++this.rawInsertsSincePrune >= 50) {
+      this.rawInsertsSincePrune = 0;
+      this.db.prepare('DELETE FROM raw WHERE id NOT IN (SELECT id FROM raw ORDER BY rowid DESC LIMIT ?)').run(MAX_RAW);
+    }
   }
 
   getRaw(id: string): unknown {

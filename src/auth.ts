@@ -4,16 +4,31 @@ import { fileURLToPath } from 'node:url';
 
 export const STORE_FILE = 'store.json';
 export const RUNTIME_FILE = 'runtime.json';
+const PRESERVED_ON_LOGOUT = new Set([
+  STORE_FILE,
+  'store.sqlite',
+  'store.sqlite-wal',
+  'store.sqlite-shm',
+  'schedules.json',
+  'httpd.pid',
+  RUNTIME_FILE,
+  'daemon.log',
+  'media',
+  'files',
+]);
 
-/** `auth/` next to `dist/`, overridable with WA_MCP_AUTH_DIR. */
+/** `auth/` next to `dist/`, overridable with WA_MCP_AUTH_DIR or WA_DATA_DIR. */
 export function defaultAuthDir(): string {
   const fromEnv = process.env['WA_MCP_AUTH_DIR'];
   if (fromEnv) return path.resolve(fromEnv);
+  const dataDir = process.env['WA_DATA_DIR'];
+  if (dataDir) return path.resolve(dataDir, 'auth');
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'auth');
 }
 
 interface CredsFile {
   registered?: boolean;
+  account?: unknown;
   me?: { id?: string; name?: string; lid?: string };
 }
 
@@ -36,10 +51,15 @@ function readCreds(authDir: string): CredsFile | undefined {
  */
 export function isRegistered(authDir: string): boolean {
   const creds = readCreds(authDir);
-  return Boolean(creds?.me?.id);
+  if (!creds?.me?.id) return false;
+  // During an incomplete 8-digit phone pairing request, Baileys writes a temporary
+  // placeholder `me = { id: "<digits>@s.whatsapp.net", name: "~" }` with `registered: false`,
+  // no `account`, and no `:device` suffix. Only treat completed device links as registered.
+  return Boolean(creds.registered || creds.account || creds.me.id.includes(':'));
 }
 
 export function readMe(authDir: string): { id: string; name?: string; lid?: string } | undefined {
+  if (!isRegistered(authDir)) return undefined;
   const me = readCreds(authDir)?.me;
   if (!me?.id) return undefined;
   const out: { id: string; name?: string; lid?: string } = { id: me.id };
@@ -48,11 +68,11 @@ export function readMe(authDir: string): { id: string; name?: string; lid?: stri
   return out;
 }
 
-/** Remove session state (after logout) but keep the message store. */
+/** Remove session state (after logout) but keep schedules, logs, pid, and message store. */
 export function clearSession(authDir: string): void {
   if (!existsSync(authDir)) return;
   for (const entry of readdirSync(authDir)) {
-    if (entry === STORE_FILE) continue;
+    if (PRESERVED_ON_LOGOUT.has(entry)) continue;
     rmSync(path.join(authDir, entry), { recursive: true, force: true });
   }
 }

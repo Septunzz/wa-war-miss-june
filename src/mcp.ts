@@ -4,6 +4,8 @@ import { defaultAuthDir } from './auth.js';
 import { baileysFactory } from './baileys.js';
 import { WaClient } from './client.js';
 import { createServer } from './server.js';
+import { WaScheduler } from './scheduler.js';
+import { attachSelfCommands } from './selfcmd.js';
 import { openStore } from './sqlstore.js';
 import { WebhookSink } from './webhook.js';
 
@@ -27,7 +29,9 @@ async function main(): Promise<void> {
     webhook: new WebhookSink({ log }),
   });
 
-  const server = createServer(client);
+  const scheduler = new WaScheduler(client, { authDir, log, autoStart: true });
+  const detachSelfCmd = attachSelfCommands(client, scheduler, log);
+  const server = createServer(client, scheduler);
   await server.connect(new StdioServerTransport());
 
   // Never block tool availability on WhatsApp: connect in the background.
@@ -37,6 +41,8 @@ async function main(): Promise<void> {
   const shutdown = (): void => {
     if (closing) return;
     closing = true;
+    detachSelfCmd();
+    scheduler.stop();
     void client.stop().finally(() => process.exit(0));
   };
   process.on('SIGINT', shutdown);

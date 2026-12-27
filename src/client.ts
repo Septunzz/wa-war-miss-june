@@ -93,12 +93,22 @@ export function toUnixSeconds(ts: unknown): number | null {
 export interface WaSocketLike {
   ev: { on<K extends keyof SocketEvents>(event: K, listener: (arg: SocketEvents[K]) => void): unknown };
   user?: { id: string; name?: string; lid?: string } | undefined;
-  sendMessage(jid: string, content: AnyMessageContent): Promise<WAMessage | undefined>;
+  sendMessage(
+    jid: string,
+    content: AnyMessageContent,
+    options?: { timestamp?: Date },
+  ): Promise<WAMessage | undefined>;
   requestPairingCode(phone: string): Promise<string>;
   logout(msg?: string): Promise<void>;
   end(error: Error | undefined): void;
   readMessages?(keys: { remoteJid: string; id: string; fromMe?: boolean }[]): Promise<void> | void;
   sendPresenceUpdate?(type: string, jid?: string): Promise<void> | void;
+  getUSyncDevices?(
+    jids: string[],
+    useCache: boolean,
+    ignoreZeroDevices: boolean,
+  ): Promise<{ user: string; device?: number; jid: string }[]>;
+  assertSessions?(jids: string[], force?: boolean): Promise<boolean>;
   groupLeave?(jid: string): Promise<void> | void;
   groupParticipantsUpdate?(
     jid: string,
@@ -244,6 +254,10 @@ export class WaClient {
   private cancelFlush: (() => void) | undefined;
   private credsChain: Promise<void> = Promise.resolve();
   private readonly webhook: WebhookSink | undefined;
+  private readonly botSentIds = new Set<string>();
+  private latestQr: string | null = null;
+  private latestPairingCode: string | null = null;
+  private welcomeOnPair = false;
 
   constructor(private readonly opts: ClientOptions) {
     this.now = opts.now ?? Date.now;
@@ -262,6 +276,23 @@ export class WaClient {
 
   get state(): ConnState {
     return this.st;
+  }
+
+  get authDir(): string {
+    return this.opts.authDir;
+  }
+
+  get currentQr(): string | null {
+    return this.latestQr;
+  }
+
+  get currentPairingCode(): string | null {
+    return this.latestPairingCode;
+  }
+
+  onSelfCommand(fn: (evt: { id: string; text: string; ts: number }) => void): () => void {
+    this.bus.on('self-command', fn);
+    return () => this.bus.off('self-command', fn);
   }
 
   onState(fn: (s: ConnState) => void): () => void {
@@ -306,7 +337,17 @@ export class WaClient {
   }
 
   private me(): { id: string; name?: string; lid?: string } | undefined {
-    return this.sock?.user ?? readMe(this.opts.authDir);
+    const disk = readMe(this.opts.authDir);
+    const live = this.sock?.user;
+    if (!live && !disk) return undefined;
+    const id = live?.id ?? disk?.id;
+    if (!id) return undefined;
+    const out: { id: string; name?: string; lid?: string } = { id };
+    const name = live?.name ?? disk?.name;
+    const lid = live?.lid ?? disk?.lid;
+    if (name) out.name = name;
+    if (lid) out.lid = lid;
+    return out;
   }
 
   // ---- lifecycle -----------------------------------------------------------
@@ -394,6 +435,9 @@ export class WaClient {
     this.connecting = true;
     const gen = ++this.gen;
     try {
+      // Flush any in-flight saveCreds() (critical right after pair-success -> 515 restart!)
+      // before useMultiFileAuthState reads creds.json from disk.
+      await this.credsChain;
       const { sock, saveCreds } = await this.opts.factory({ authDir: this.opts.authDir });
       if (this.stopped || gen !== this.gen) {
         try {
@@ -445,6 +489,7 @@ export class WaClient {
           const fresh = this.safeIngest(m);
           added = fresh || added;
           if (fresh && !m.key?.fromMe) this.pushInbound(m);
+          if (m.key?.fromMe) this.checkSelfCommand(m);
         }
         if (added) this.bus.emit('message');
         this.scheduleFlush();
@@ -596,20 +641,40 @@ export class WaClient {
   private onConnectionUpdate(sock: WaSocketLike, u: Partial<ConnectionState>): void {
     if (u.qr) {
       if (this.pairingPhone) {
+        this.latestQr = null;
         void this.requestCode(sock, this.pairingPhone);
       } else {
+        this.latestQr = u.qr;
+        this.latestPairingCode = null;
         this.apply({ type: 'qr' });
         this.bus.emit('qr', u.qr);
       }
     }
     if (u.connection === 'open') {
       this.attempt = 0;
+      this.allowPairing = false;
+      this.pairingPhone = undefined;
+      this.latestQr = null;
+      this.latestPairingCode = null;
       this.apply({ type: 'open' });
+      if (this.welcomeOnPair) {
+        this.welcomeOnPair = false;
+        setTimeout(() => {
+          void this.sendToSelf(
+            '🤖 *WA Bot & Universal Scheduler Aktif!*\n' +
+              'Perangkat berhasil tertaut sempurna.\n\n' +
+              'Ketik *!menu* untuk melihat daftar perintah HP, atau *!list* untuk mengecek jadwal yang aktif.',
+          ).catch(() => undefined);
+        }, 1500).unref?.();
+      }
     }
     if (u.connection === 'close') {
       const err = u.lastDisconnect?.error;
       const code = statusCodeOf(err);
       this.sock = undefined;
+      if (code !== RESTART_REQUIRED) {
+        this.latestQr = null;
+      }
       const closeEvent: ConnEvent = { type: 'close' };
       if (code !== undefined) closeEvent.code = code;
       if (err?.message) closeEvent.message = err.message;
@@ -622,7 +687,14 @@ export class WaClient {
     if (this.codeRequested) return;
     this.codeRequested = true;
     try {
+      // Give WhatsApp's initial pair-device frame 600ms to settle in live runtime
+      if (this.timers === realTimers) {
+        await new Promise((r) => setTimeout(r, 600));
+      }
       const code = await sock.requestPairingCode(phone);
+      const formatted =
+        code.length === 8 && !code.includes('-') ? `${code.slice(0, 4)}-${code.slice(4)}` : code;
+      this.latestPairingCode = formatted;
       this.apply({ type: 'pairing_code' });
       this.bus.emit('pairing-code', code);
     } catch (err) {
@@ -634,6 +706,8 @@ export class WaClient {
   private handleClose(code: number | undefined): void {
     if (this.stopped) return;
     if (code === LOGGED_OUT) {
+      this.latestQr = null;
+      this.latestPairingCode = null;
       try {
         clearSession(this.opts.authDir);
       } catch (err) {
@@ -648,6 +722,30 @@ export class WaClient {
     }
     if (code === RESTART_REQUIRED) {
       this.scheduleReconnect(true);
+      return;
+    }
+    // If an uncompleted pairing attempt closed/timed out (not a 515 pairing success),
+    // wipe any half-written placeholder creds.json and stop reconnecting until requested.
+    if (!isRegistered(this.opts.authDir) && !this.allowPairing) {
+      try {
+        clearSession(this.opts.authDir);
+      } catch {
+        /* best effort */
+      }
+      this.apply({ type: 'init', registered: false });
+      return;
+    }
+    if (this.st.status === 'pairing' && !isRegistered(this.opts.authDir)) {
+      this.allowPairing = false;
+      this.pairingPhone = undefined;
+      this.latestQr = null;
+      this.latestPairingCode = null;
+      try {
+        clearSession(this.opts.authDir);
+      } catch {
+        /* best effort */
+      }
+      this.apply({ type: 'init', registered: false });
       return;
     }
     if (this.st.status === 'not_paired' && !this.allowPairing) return;
@@ -706,18 +804,23 @@ export class WaClient {
     }
     const sock = await this.requireReady();
     const ids: string[] = [];
+    const sendOpts =
+      input.timestampMs !== undefined ? { timestamp: new Date(input.timestampMs) } : undefined;
     for (const base of payloads) {
       const content = quoted
         ? (Object.assign({}, base, { quoted }) as unknown as AnyMessageContent)
         : base;
       let sent: WAMessage | undefined;
       try {
-        sent = await sock.sendMessage(jid, content);
+        sent = sendOpts
+          ? await sock.sendMessage(jid, content, sendOpts)
+          : await sock.sendMessage(jid, content);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         throw new WaError('SEND_FAILED', `WhatsApp rejected the send: ${msg}`);
       }
       if (sent?.key?.id) {
+        this.rememberBotSent(sent.key.id);
         ids.push(sent.key.id);
         this.safeIngest(sent);
         this.recordReceipt(jid, sent.key.id, 'sent');
@@ -1187,6 +1290,209 @@ export class WaClient {
       const msg = err instanceof Error ? err.message : String(err);
       throw new WaError('SEND_FAILED', `Group creation failed: ${msg}`);
     }
+  }
+
+  private rememberBotSent(id: string): void {
+    this.botSentIds.add(id);
+    if (this.botSentIds.size > 1000) {
+      const first = this.botSentIds.values().next().value;
+      if (first !== undefined) this.botSentIds.delete(first);
+    }
+  }
+
+  private isSelfChatKey(key: { remoteJid?: string | null; remoteJidAlt?: string | null }): boolean {
+    const me = this.me();
+    if (!me) return false;
+    const safeNorm = (v: string | null | undefined): string => {
+      if (!v) return '';
+      try {
+        return normalizeJid(v);
+      } catch {
+        const at = v.lastIndexOf('@');
+        if (at < 0) return '';
+        const u = (v.slice(0, at).split(':')[0] ?? '').split('_')[0] ?? '';
+        const s = v.slice(at + 1).toLowerCase();
+        return u && s ? `${u}@${s}` : '';
+      }
+    };
+    const myPhone = safeNorm(me.id);
+    const myLid = safeNorm(me.lid);
+    const rem = safeNorm(key.remoteJid);
+    const alt = safeNorm(key.remoteJidAlt);
+    return (
+      (myPhone !== '' && (rem === myPhone || alt === myPhone)) ||
+      (myLid !== '' && (rem === myLid || alt === myLid))
+    );
+  }
+
+  private checkSelfCommand(m: WAMessage): void {
+    const id = m.key?.id;
+    if (!id || this.botSentIds.has(id)) return;
+    if (!this.isSelfChatKey(m.key ?? {})) return;
+    const desc = describeMessage(m);
+    const text = desc?.text?.trim() ?? '';
+    if (!text.startsWith('!')) return;
+    const nowSec = Math.floor(this.now() / 1000);
+    const ts = toUnixSeconds(m.messageTimestamp) ?? nowSec;
+    // Ignore historical messages synced from hours/days ago
+    if (Math.abs(nowSec - ts) > 180) return;
+    this.bus.emit('self-command', { id, text, ts });
+  }
+
+  /**
+   * Pre-warm WebSocket connection AND pre-fetch recipient USync devices + Signal E2EE
+   * encryption sessions into Baileys' in-memory cache BEFORE an exact-second War send.
+   *
+   * Without target E2EE pre-warming, `sock.sendMessage()` at T=0 stalls 300-1100ms
+   * doing cold USync device enumeration + Signal pre-key network round-trips!
+   */
+  async preWarm(targetJid?: string): Promise<void> {
+    const sock = await this.requireReady();
+    try {
+      await sock.sendPresenceUpdate?.('available');
+    } catch {
+      /* presence update is best-effort */
+    }
+    if (!targetJid) return;
+
+    try {
+      const dest = normalizeJid(targetJid);
+      if (dest.endsWith('@g.us')) {
+        const meta = await sock.groupMetadata?.(dest);
+        if (meta?.participants && sock.getUSyncDevices && sock.assertSessions) {
+          const pJids = meta.participants.map((p) => p.id).filter((id): id is string => Boolean(id));
+          if (pJids.length > 0 && pJids.length <= 250) {
+            const devs = await sock.getUSyncDevices(pJids, true, false);
+            const allJids = devs.map((d) => d.jid).filter(Boolean);
+            if (allJids.length > 0) await sock.assertSessions(allJids);
+          }
+        }
+      } else if (sock.getUSyncDevices && sock.assertSessions) {
+        const me = this.me();
+        const queryJids: string[] = [dest];
+        if (me?.id) {
+          try {
+            queryJids.unshift(normalizeJid(me.id));
+          } catch {
+            /* ignore */
+          }
+        }
+        const devs = await sock.getUSyncDevices(queryJids, true, false);
+        const meRaw = sock.user?.id;
+        const meLid = sock.user?.lid;
+        const sessionTargets = devs
+          .map((d) => d.jid)
+          .filter((j) => Boolean(j) && j !== meRaw && j !== meLid);
+        if (sessionTargets.length > 0) {
+          await sock.assertSessions(sessionTargets);
+        }
+      }
+    } catch (err) {
+      this.log(`target E2EE preWarm notice (${targetJid}): ${String(err)}`);
+    }
+  }
+
+  /** Send a message to the user's own WhatsApp Self-Chat ("Message Yourself"). */
+  async sendToSelf(text: string): Promise<SendResult> {
+    const prof = this.getProfile();
+    return this.send(normalizeJid(prof.jid), { text });
+  }
+
+  /**
+   * Initiate live pairing inside a running daemon without restarting it.
+   * When `phone` is given (e.g. "081234567890" or "+6281234567890"), returns an
+   * 8-character WhatsApp pairing code to enter on the phone. Otherwise returns a QR string.
+   */
+  async startPairing(phone?: string, timeoutMs = 20_000): Promise<{
+    status: 'already_paired' | 'pairing_code' | 'qr';
+    code?: string;
+    qr?: string;
+    phone?: string;
+  }> {
+    if (isRegistered(this.opts.authDir) && this.st.connected) {
+      return { status: 'already_paired' };
+    }
+    let cleanDigits: string | undefined;
+    if (phone && phone.trim()) {
+      let d = phone.replace(/\D/g, '');
+      if (d.startsWith('08')) d = '62' + d.slice(1);
+      else if (d.startsWith('00')) d = d.slice(2);
+      else if (d.startsWith('8') && d.length >= 9 && d.length <= 13) d = '62' + d;
+      cleanDigits = normalizePhoneDigits(`+${d}`);
+    }
+
+    // Tear down any previous half-open pairing socket cleanly
+    this.cancelReconnect?.();
+    this.cancelReconnect = undefined;
+    if (this.sock) {
+      this.gen++;
+      try {
+        this.sock.end(undefined);
+      } catch {
+        /* ignore */
+      }
+      this.sock = undefined;
+    }
+
+    // Always wipe any leftover incomplete pairing state before starting a fresh handshake!
+    await this.credsChain;
+    if (!isRegistered(this.opts.authDir)) {
+      clearSession(this.opts.authDir);
+    }
+
+    this.stopped = false;
+    this.started = true;
+    this.allowPairing = true;
+    this.pairingPhone = cleanDigits;
+    this.codeRequested = false;
+    this.latestQr = null;
+    this.latestPairingCode = null;
+    this.welcomeOnPair = true;
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let offCode: () => void = () => undefined;
+      let offQr: () => void = () => undefined;
+      const finish = (
+        err?: Error,
+        val?: { status: 'already_paired' | 'pairing_code' | 'qr'; code?: string; qr?: string; phone?: string },
+      ): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        offCode();
+        offQr();
+        if (err || !val) reject(err ?? new Error('Pairing failed'));
+        else resolve(val);
+      };
+
+      const timer = setTimeout(
+        () => finish(new WaError('NOT_CONNECTED', 'Waktu meminta kode pairing habis. Coba klik lagi.')),
+        timeoutMs,
+      );
+
+      offCode = this.onPairingCode((rawCode) => {
+        const formatted =
+          rawCode.length === 8 && !rawCode.includes('-')
+            ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}`
+            : rawCode;
+        finish(undefined, {
+          status: 'pairing_code',
+          code: formatted,
+          ...(cleanDigits ? { phone: `+${cleanDigits}` } : {}),
+        });
+      });
+
+      offQr = this.onQr((qr) => {
+        if (!cleanDigits) {
+          finish(undefined, { status: 'qr', qr });
+        }
+      });
+
+      void this.connect().catch((err: unknown) =>
+        finish(err instanceof Error ? err : new Error(String(err))),
+      );
+    });
   }
 
   async logout(): Promise<void> {

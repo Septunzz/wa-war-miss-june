@@ -1,0 +1,17 @@
+auth
+workspaces
+data
+bin
+node_modules
+dist
+.git
+.github
+test
+*.log
+*.pid
+*.sqlite*
+*.db
+.env
+.env.*
+.serena
+.verify

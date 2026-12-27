@@ -47,6 +47,11 @@ const HELPER_NAMES = [
   'deleteMessage',
   'leaveGroup',
   'groupParticipants',
+  'scheduleMessage',
+  'listSchedules',
+  'updateSchedule',
+  'cancelSchedule',
+  'getClockStatus',
 ] as const;
 
 const defaults: WaApi = {
@@ -82,6 +87,11 @@ const defaults: WaApi = {
   deleteMessage: async () => ({ chat: JID, message_id: 'M1', revoked: false }),
   leaveGroup: async () => ({ chat: 'g@g.us', left: false }),
   groupParticipants: async () => ({ chat: 'g@g.us', action: 'remove', results: [] }),
+  scheduleMessage: async () => ({ id: 'J1', status: 'pending' }),
+  listSchedules: async () => ({ pending_count: 0, jobs: [] }),
+  updateSchedule: async () => ({ id: 'J1', status: 'pending' }),
+  cancelSchedule: async () => ({ cancelled: ['J1'], count: 1 }),
+  getClockStatus: async () => ({ offset_ms: 0, source: 'local' }),
 };
 
 function stubApi(over: Partial<WaApi> = {}): WaApi {

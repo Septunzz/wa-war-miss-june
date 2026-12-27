@@ -30,6 +30,8 @@ import type { FileApi } from './files.js';
 import { WaitCoordinator } from './waits.js';
 import { openStore } from './sqlstore.js';
 import { WebhookSink } from './webhook.js';
+import { WaScheduler } from './scheduler.js';
+import type { RepeatMode } from './scheduler.js';
 
 export const DEFAULT_TIMEOUT_MS = 5000;
 /**
@@ -86,6 +88,28 @@ export interface WaApi {
     phones: string[],
     confirm?: boolean,
   ): Promise<unknown>;
+  // Universal Scheduler & Atomic Clock
+  scheduleMessage(
+    to: string,
+    when: string,
+    text: string,
+    opts?: { war_mode?: boolean; offset_ms?: number; repeat?: RepeatMode; label?: string; media_path?: string },
+  ): Promise<unknown>;
+  listSchedules(filter?: 'pending' | 'history' | 'all', limit?: number): Promise<unknown>;
+  updateSchedule(
+    id: string,
+    patch: {
+      when?: string;
+      to?: string;
+      text?: string;
+      war_mode?: boolean;
+      offset_ms?: number;
+      repeat?: RepeatMode;
+      label?: string;
+    },
+  ): Promise<unknown>;
+  cancelSchedule(id: string): Promise<unknown>;
+  getClockStatus(): Promise<unknown>;
 }
 
 /** Typing indicator states, matching the tool server's send_typing. */
@@ -335,7 +359,8 @@ export function findForbiddenGlobal(code: string): string | undefined {
 }
 
 /** Bind the wa surface to a live client. */
-export function createWaApi(client: WaClient): WaApi {
+export function createWaApi(client: WaClient, schedulerArg?: WaScheduler): WaApi {
+  const scheduler = schedulerArg ?? new WaScheduler(client, { authDir: client.authDir });
   return {
     getStatus: async () => client.status(),
     listChats: async (limit = 20) => client.listChats(limit),
@@ -384,6 +409,23 @@ export function createWaApi(client: WaClient): WaApi {
     leaveGroup: async (chat, confirm) => client.leaveGroup(chat, confirm === true),
     groupParticipants: async (chat, action, phones, confirm) =>
       client.groupParticipants(chat, action, phones, confirm === true),
+
+    scheduleMessage: async (to, when, text, opts) =>
+      scheduler.schedule({
+        to,
+        when,
+        text,
+        war_mode: opts?.war_mode ?? false,
+        ...(opts?.offset_ms !== undefined ? { offset_ms: opts.offset_ms } : {}),
+        repeat: opts?.repeat ?? 'none',
+        ...(opts?.label ? { label: opts.label } : {}),
+        ...(opts?.media_path ? { media_path: opts.media_path } : {}),
+        source: 'ai',
+      }),
+    listSchedules: async (filter = 'pending', limit = 30) => scheduler.list(filter, limit),
+    updateSchedule: async (id, patch) => scheduler.update({ id, ...patch }),
+    cancelSchedule: async (id) => scheduler.cancel(id),
+    getClockStatus: async () => scheduler.clock.sync(),
   };
 }
 
@@ -581,7 +623,12 @@ export async function runCode(
       '  getGroupInvite: function (chat, reset) { return host("getGroupInvite", args([chat, reset === true])).then(unwrap); },' +
       '  deleteMessage: function (chat, messageId, confirm) { return host("deleteMessage", args([chat, messageId, confirm === true])).then(unwrap); },' +
       '  leaveGroup: function (chat, confirm) { return host("leaveGroup", args([chat, confirm === true])).then(unwrap); },' +
-      '  groupParticipants: function (chat, action, phones, confirm) { return host("groupParticipants", args([chat, action, phones, confirm === true])).then(unwrap); }' +
+      '  groupParticipants: function (chat, action, phones, confirm) { return host("groupParticipants", args([chat, action, phones, confirm === true])).then(unwrap); },' +
+      '  scheduleMessage: function (to, when, text, opts) { return host("scheduleMessage", args([to, when, text, opts])).then(unwrap); },' +
+      '  listSchedules: function (filter, limit) { return host("listSchedules", args([filter, limit])).then(unwrap); },' +
+      '  updateSchedule: function (id, patch) { return host("updateSchedule", args([id, patch])).then(unwrap); },' +
+      '  cancelSchedule: function (id) { return host("cancelSchedule", args([id])).then(unwrap); },' +
+      '  getClockStatus: function () { return host("getClockStatus", "[]").then(unwrap); }' +
       '};' +
       // The file surface is rooted: every path must resolve inside a root.
       'globalThis.wa.files = {' +
@@ -671,12 +718,14 @@ export interface CodeModeOptions {
   files?: FileApi;
   /** Pre-built wait coordinator. */
   waits?: WaitCoordinator;
+  /** Shared persistent scheduler instance. */
+  scheduler?: WaScheduler;
 }
 
 /** The MCP server for code mode: one tool, one global. */
 export function createCodeModeServer(client: WaClient, options: CodeModeOptions = {}): McpServer {
   const server = new McpServer({ name: 'wa-mcp-code', version: '1.0.0' });
-  const api = createWaApi(client);
+  const api = createWaApi(client, options.scheduler);
   const files = options.files ?? (options.authDir ? createFileApi(options.authDir) : undefined);
   const waits = options.waits ?? new WaitCoordinator(client);
   server.registerTool(
@@ -688,6 +737,7 @@ export function createCodeModeServer(client: WaClient, options: CodeModeOptions 
         'Writes: wa.send(to, text), wa.sendMessage(to, text?, mediaPath?, caption?, replyTo?, mentions?), wa.sendLocation(to, latitude, longitude, name?, address?), wa.sendContact(to, [{name, phone, email?}]), wa.sendSticker(to, mediaPath), wa.reactMessage(chat, messageId, emoji), wa.markRead(chat, messageId?), wa.editMessage(chat, messageId, text), wa.sendTyping(chat, state?). ' +
         'To tag someone in a group, pass their JID in mentions AND put the matching @<number> in the text; passes one without the other notifies nobody. ' +
         'Groups: wa.getGroupInfo(chat), wa.createGroup(subject, phones[]), wa.updateGroup(chat, subject?, description?), wa.getGroupInvite(chat, reset?). ' +
+        'Scheduler (NTP atomic WIB precision): wa.scheduleMessage(to, when, text, {war_mode?, offset_ms?, repeat?, label?}), wa.listSchedules(filter?, limit?), wa.updateSchedule(id, patch), wa.cancelSchedule(id), wa.getClockStatus(). ' +
         'Destructive, need confirm:true: wa.deleteMessage(chat, messageId, confirm), wa.leaveGroup(chat, confirm), wa.groupParticipants(chat, action, phones[], confirm). ' +
         'Waits: wa.waitForMessages(timeoutS?, chat?) returns {messages, timed_out, cursor, clamped, budget_exhausted}; a wait longer than the snippet budget is CLAMPED and resumes on the next call from the cursor. wa.waitForMessage(timeoutS?, chat?, contains?) waits for a message whose text contains a substring. ' +
         'Files: wa.files is rooted to the media directory. wa.files.root(), wa.files.roots(), wa.files.readText(path), wa.files.readBase64(path), wa.files.writeText(path, text), wa.files.writeBase64(path, data), wa.files.list(dir?), wa.files.stat(path), wa.files.remove(path), wa.files.exists(path). Paths outside the roots raise FILE_FORBIDDEN. Media paths passed to sendMessage/sendSticker must be inside a root too. ' +

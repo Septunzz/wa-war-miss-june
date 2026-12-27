@@ -26,6 +26,8 @@ const port = Number(process.env['WA_MCP_HTTP_PORT'] ?? DEFAULT_PORT);
 /** Keeps the daemon session alive and marks it as live traffic. */
 const heartbeatMs = 30_000;
 const base = 'http://127.0.0.1:' + (Number.isFinite(port) && port > 0 ? port : DEFAULT_PORT);
+const useFullTools = process.argv.includes('--tools') || process.env['WA_MCP_MODE'] === 'tools';
+const mcpPath = useFullTools ? '/mcp-tools' : '/mcp';
 
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => {
@@ -44,7 +46,7 @@ async function healthy(): Promise<boolean> {
 async function ensureDaemon(): Promise<void> {
   if (await healthy()) return;
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const args = [path.join(here, 'http.js'), '--port', String(new URL(base).port)];
+  const args = [path.join(here, 'http.js'), '--port', String(new URL(base).port), '--always-on'];
   const authDir = process.env['WA_MCP_AUTH_DIR'];
   if (authDir) args.push('--auth-dir', authDir);
   log('daemon not running, starting it');
@@ -81,7 +83,7 @@ function sessionHolder(authDir: string): number | undefined {
 async function main(): Promise<void> {
   await ensureDaemon();
 
-  const transport = new StreamableHTTPClientTransport(new URL(base + '/mcp'));
+  const transport = new StreamableHTTPClientTransport(new URL(base + mcpPath));
   const client = new Client({ name: 'wa-mcp-launch', version: '1.0.0' }, { capabilities: {} });
   await client.connect(transport);
 

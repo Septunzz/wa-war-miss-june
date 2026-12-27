@@ -14,6 +14,7 @@ import { z } from 'zod';
 import type { WaClient } from './client.js';
 import { WaError, toEnvelope } from './errors.js';
 import type { Envelope } from './errors.js';
+import { WaScheduler } from './scheduler.js';
 
 export interface ToolDef {
   name: string;
@@ -51,7 +52,8 @@ function parse<S extends z.ZodRawShape>(shape: S, args: Record<string, unknown>)
  * destructive ones (delete_message, leave_group) sit at the end where they are
  * least likely to be picked by accident.
  */
-export function createTools(client: WaClient): ToolDef[] {
+export function createTools(client: WaClient, schedulerArg?: WaScheduler): ToolDef[] {
+  const scheduler = schedulerArg ?? new WaScheduler(client, { authDir: client.authDir });
   const sendShape = {
     to: z.string().describe('Recipient: phone number like +911234567890, or a JID (…@s.whatsapp.net, …@g.us).'),
     text: z.string().optional().describe('Message text. Required unless media_path is given; used as caption if no caption.'),
@@ -509,6 +511,126 @@ export function createTools(client: WaClient): ToolDef[] {
         'Status of the inbound webhook sink (WA_MCP_WEBHOOK_URL): enabled, url, delivered/failed counts, last error.',
       shape: {},
       run: () => toEnvelope(async () => client.webhookStatus()),
+    },
+    // ---- universal scheduler & atomic clock --------------------------------
+    {
+      name: 'schedule_message',
+      description:
+        'Schedule a WhatsApp message to be sent automatically in the background at an exact WIB time (millisecond NTP atomic precision). ' +
+        'Accepts phone numbers (08xxx, +62xxx), "saya"/"me", JIDs, or contact names! ' +
+        'Accepts flexible WIB times: "2026-12-28 07:00:00", "28-12-2026 07:00:00", "besok 08:00", "07:00", "+15s", or ISO-8601. ' +
+        'Set war_mode=true for exact-second war/registration drops (monotonic NTP burst sync + target E2EE session pre-warm + +15ms default precision offset).',
+      shape: {
+        to: z.string().describe('Recipient: phone (08xxx / +62xxx), contact name, "saya", or JID.'),
+        when: z.string().describe('Target time in WIB, e.g. "2026-12-28 07:00:00", "besok 08:00", "07:00", "+15s".'),
+        text: z.string().describe('Message text (multi-line supported).'),
+        war_mode: z
+          .boolean()
+          .default(false)
+          .describe('Enable high-precision War Mode (burst NTP sync, E2EE target pre-warm, +15ms default offset).'),
+        offset_ms: z
+          .number()
+          .int()
+          .min(-2000)
+          .max(5000)
+          .optional()
+          .describe('Optional custom millisecond offset from target time (defaults to +15 in war_mode, 0 otherwise).'),
+        repeat: z.enum(['none', 'daily', 'weekly']).default('none').describe('Recurrence: none, daily, or weekly.'),
+        label: z.string().optional().describe('Optional human-readable title, e.g. "War Kelas Miss June".'),
+        media_path: z.string().optional().describe('Optional local file path to attach.'),
+      },
+      run: (args) =>
+        toEnvelope(async () => {
+          const a = parse(
+            {
+              to: z.string(),
+              when: z.string(),
+              text: z.string(),
+              war_mode: z.boolean().default(false),
+              offset_ms: z.number().int().min(-5000).max(5000).optional(),
+              repeat: z.enum(['none', 'daily', 'weekly']).default('none'),
+              label: z.string().optional(),
+              media_path: z.string().optional(),
+            },
+            args,
+          );
+          return scheduler.schedule({
+            to: a.to,
+            when: a.when,
+            text: a.text,
+            war_mode: a.war_mode,
+            ...(a.offset_ms !== undefined ? { offset_ms: a.offset_ms } : {}),
+            repeat: a.repeat,
+            ...(a.label ? { label: a.label } : {}),
+            ...(a.media_path ? { media_path: a.media_path } : {}),
+            source: 'ai',
+          });
+        }),
+    },
+    {
+      name: 'list_schedules',
+      description: 'List scheduled WhatsApp messages (pending queue, history, or all) along with current atomic WIB time.',
+      shape: {
+        filter: z.enum(['pending', 'history', 'all']).default('pending').describe('Which schedules to list.'),
+        limit: limitSchema(30).describe('Max schedules to return (1-200).'),
+      },
+      run: (args) =>
+        toEnvelope(async () => {
+          const a = parse(
+            { filter: z.enum(['pending', 'history', 'all']).default('pending'), limit: limitSchema(30) },
+            args,
+          );
+          return scheduler.list(a.filter, a.limit);
+        }),
+    },
+    {
+      name: 'update_schedule',
+      description: 'Modify an existing pending scheduled message (change time, recipient, text, war_mode, or offset_ms).',
+      shape: {
+        id: z.string().describe('Schedule ID, e.g. "J1".'),
+        when: z.string().optional().describe('New target time in WIB.'),
+        to: z.string().optional().describe('New recipient phone, contact name, or JID.'),
+        text: z.string().optional().describe('New message text.'),
+        war_mode: z.boolean().optional().describe('Toggle War Mode.'),
+        offset_ms: z.number().int().min(-5000).max(5000).optional().describe('New millisecond offset.'),
+        repeat: z.enum(['none', 'daily', 'weekly']).optional().describe('New repeat mode.'),
+        label: z.string().optional().describe('New label.'),
+      },
+      run: (args) =>
+        toEnvelope(async () => {
+          const a = parse(
+            {
+              id: z.string(),
+              when: z.string().optional(),
+              to: z.string().optional(),
+              text: z.string().optional(),
+              war_mode: z.boolean().optional(),
+              offset_ms: z.number().int().min(-5000).max(5000).optional(),
+              repeat: z.enum(['none', 'daily', 'weekly']).optional(),
+              label: z.string().optional(),
+            },
+            args,
+          );
+          return scheduler.update(a);
+        }),
+    },
+    {
+      name: 'cancel_schedule',
+      description: 'Cancel a pending scheduled WhatsApp message by ID (e.g. "J1"), or pass "all" / "semua" to cancel all.',
+      shape: {
+        id: z.string().describe('Schedule ID (e.g. "J1") or "all" / "semua".'),
+      },
+      run: (args) =>
+        toEnvelope(async () => {
+          const a = parse({ id: z.string() }, args);
+          return scheduler.cancel(a.id);
+        }),
+    },
+    {
+      name: 'get_clock_status',
+      description: 'Sync and inspect the NTP atomic clock offset (milliseconds vs local Windows clock) and current WIB time.',
+      shape: {},
+      run: () => toEnvelope(async () => scheduler.clock.sync()),
     },
   ];
 }

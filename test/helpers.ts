@@ -10,7 +10,7 @@ type Listener = (arg: never) => void;
 export class FakeSocket implements WaSocketLike {
   handlers = new Map<string, Listener[]>();
   user: WaSocketLike['user'] = { id: '911234567890:12@s.whatsapp.net', name: 'Aswath', lid: '1234@lid' };
-  sent: { jid: string; content: unknown }[] = [];
+  sent: { jid: string; content: unknown; options?: { timestamp?: Date } }[] = [];
   ended = false;
   pairingRequests: string[] = [];
   sendImpl: (jid: string, content: unknown) => Promise<WAMessage | undefined> = async () => ({
@@ -31,8 +31,8 @@ export class FakeSocket implements WaSocketLike {
     for (const l of this.handlers.get(event) ?? []) (l as unknown as (a: SocketEvents[K]) => void)(arg);
   }
 
-  async sendMessage(jid: string, content: unknown): Promise<WAMessage | undefined> {
-    this.sent.push({ jid, content });
+  async sendMessage(jid: string, content: unknown, options?: { timestamp?: Date }): Promise<WAMessage | undefined> {
+    this.sent.push(options ? { jid, content, options } : { jid, content });
     return this.sendImpl(jid, content);
   }
   async requestPairingCode(phone: string): Promise<string> {
@@ -135,7 +135,13 @@ export interface Harness {
 }
 
 export function makeHarness(registered: boolean, extra: Partial<ClientOptions> = {}): Harness {
-  const authDir = tmpAuthDir(registered);
+  const authDir = extra.authDir ?? tmpAuthDir(registered);
+  if (extra.authDir && registered) {
+    writeFileSync(
+      path.join(authDir, 'creds.json'),
+      JSON.stringify({ registered: true, me: { id: '911234567890:12@s.whatsapp.net', name: 'Aswath', lid: '1234@lid' } }),
+    );
+  }
   const sockets: FakeSocket[] = [];
   const timers = new ManualTimers();
   const logs: string[] = [];

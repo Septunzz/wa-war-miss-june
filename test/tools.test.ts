@@ -76,13 +76,15 @@ describe('MCP server over an in-memory transport', () => {
     await Promise.all([server.connect(a), client.connect(b)]);
 
     const { tools } = await client.listTools();
-    expect(tools.map((t) => t.name)).toHaveLength(31);
+    expect(tools.map((t) => t.name)).toHaveLength(36);
     expect(tools.map((t) => t.name).sort()).toEqual([
+      'cancel_schedule',
       'create_group',
       'delete_message',
       'download_media',
       'edit_message',
       'get_chat',
+      'get_clock_status',
       'get_group_info',
       'get_group_invite',
       'get_last_interaction',
@@ -97,8 +99,10 @@ describe('MCP server over an in-memory transport', () => {
       'leave_group',
       'list_chats',
       'list_contacts',
+      'list_schedules',
       'mark_read',
       'react_message',
+      'schedule_message',
       'search_contacts',
       'search_messages',
       'send_contact',
@@ -108,6 +112,7 @@ describe('MCP server over an in-memory transport', () => {
       'send_typing',
       'sync_contacts',
       'update_group',
+      'update_schedule',
       'wait_for_messages',
     ]);
 

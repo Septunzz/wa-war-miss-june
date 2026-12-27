@@ -63,6 +63,8 @@ export interface SendInput {
    * produces text that looks like a tag but notifies nobody.
    */
   mentions?: string[];
+  /** Explicit epoch timestamp (ms) stamped onto the outbound WhatsApp protobuf header. */
+  timestampMs?: number;
 }
 
 /**

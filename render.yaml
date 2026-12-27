@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: wa-war-scheduler
+    runtime: docker
+    region: singapore
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: WA_CLOUD_MODE
+        value: "1"
+      - key: WA_OWNER_USERNAME
+        value: raihan
+      - key: WA_OWNER_PIN
+        sync: false
+      - key: WA_DATA_DIR
+        value: /data

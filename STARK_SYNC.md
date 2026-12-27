@@ -46,4 +46,9 @@ Proyek satu-fungsi `wa-war-miss-june` (Puppeteer/`whatsapp-web.js`) telah digant
   1. **Dual-Mode Hosting (`src/http.ts`, `src/tunnel.ts`, `src/auth.ts`)**: Otomatis mendeteksi environment Cloud (`WA_CLOUD_MODE=1`, `PORT`, Railway, Render, Fly.io, Koyeb, HF Spaces) → bind ke `0.0.0.0:$PORT`, `alwaysOn=true`, menyimpan seluruh sesi Owner & Guest di persistent volume `WA_DATA_DIR=/data` (`/data/auth` & `/data/workspaces`), serta mendeteksi URL publik HTTPS permanen tanpa butuh `cloudflared.exe`.
   2. **Bootstrap & Anti-Lockout Cloud Owner (`src/tenants.ts`, `src/dashboard.ts`)**: Mendukung `WA_OWNER_USERNAME`, `WA_OWNER_PIN`, `WA_INVITE_CODE` via Environment Variables, tombol `🔑 Ganti PIN Owner` di dashboard, dan proteksi agar Owner Cloud tidak pernah terkunci (`lockout`) saat menonaktifkan akses publik tamu (`publicEnabled = false`).
   3. **Production Container (`Dockerfile` Node 24 + `package.json`)**: Memindahkan `qrcode` ke `dependencies` produksi agar render QR PNG tetap jalan setelah `npm prune --omit=dev`, lengkap dengan `Dockerfile` (`node:24-bookworm-slim`), `railway.json`, `render.yaml`, dan panduan `CLOUD_HOSTING.md`.
+- **Status Live Deployment (2026-12-27 23:27 WIB)**:
+  - **GitHub Repo**: `https://github.com/Septunzz/wa-war-miss-june`
+  - **Railway 24/7 Singapore Server (`asia-southeast1-eqsg3a`)**: Active Always-On container (`sleepApplication: false`, `restartPolicyType: ALWAYS`)
+  - **Persistent Volume**: SSD Volume ter-mount di `/data` (`/data/auth` & `/data/workspaces`)
+  - **Verifikasi Live**: HTTP 200 `/health`, isolasi 401/403 aktif, SNTP Atomic Clock Singapura `offset=0ms`, `RTT=1.6ms` (`time.cloudflare.com`).
 
